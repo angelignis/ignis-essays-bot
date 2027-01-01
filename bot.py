@@ -9,7 +9,8 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from aiohttp import web
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,6 +22,9 @@ PRIVACY_URL = os.getenv("PRIVACY_URL", "").strip()
 ESSAY_RU = Path(os.getenv("ESSAY_RU", str(ASSETS_DIR / "ZHERTVA_ignis_essay_01.pdf")))
 ESSAY_EN = Path(os.getenv("ESSAY_EN", str(ASSETS_DIR / "ZHERTVA_ignis_essay_01_en.pdf")))
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/telegram/webhook").strip() or "/telegram/webhook"
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 router = Router()
 
@@ -236,15 +240,59 @@ async def privacy(message: Message) -> None:
         await message.answer("Ссылка на политику будет добавлена перед публикацией бота.")
 
 
+async def health(_: web.Request) -> web.Response:
+    return web.json_response({"ok": True, "service": "ignis-essays-bot"})
+
+
+async def webhook(request: web.Request) -> web.Response:
+    if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+        return web.Response(status=403, text="forbidden")
+
+    bot: Bot = request.app["bot"]
+    dispatcher: Dispatcher = request.app["dispatcher"]
+    payload = await request.json()
+    update = Update.model_validate(payload, context={"bot": bot})
+    await dispatcher.feed_update(bot, update)
+    return web.json_response({"ok": True})
+
+
 async def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is not set")
+    if not PUBLIC_URL:
+        raise RuntimeError("PUBLIC_URL or RENDER_EXTERNAL_URL is not set")
+
     init_db()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dispatcher = Dispatcher()
     dispatcher.include_router(router)
     logging.basicConfig(level=logging.INFO)
-    await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
+
+    webhook_url = f"{PUBLIC_URL}{WEBHOOK_PATH}"
+    await bot.set_webhook(
+        webhook_url,
+        secret_token=WEBHOOK_SECRET or None,
+        drop_pending_updates=True,
+        allowed_updates=dispatcher.resolve_used_update_types(),
+    )
+
+    app = web.Application()
+    app["bot"] = bot
+    app["dispatcher"] = dispatcher
+    app.router.add_get("/health", health)
+    app.router.add_post(WEBHOOK_PATH, webhook)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000")))
+    await site.start()
+    logging.info("IGNIS webhook is listening on %s", webhook_url)
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
